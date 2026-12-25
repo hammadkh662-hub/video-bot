@@ -1,0 +1,803 @@
+name: AI Studio APK Builder
+
+on:
+  workflow_dispatch:
+    inputs:
+      zip_path:
+        description: 'Repository path to the uploaded Google AI Studio .zip archive'
+        required: false
+        type: string
+        default: ''
+      app_name:
+        description: 'Optional display name for generated wrapper app'
+        required: false
+        type: string
+        default: ''
+      package_name:
+        description: 'Optional Android applicationId for generated wrapper app'
+        required: false
+        type: string
+        default: ''
+      artifact_name:
+        description: 'Artifact name for the built APK'
+        required: false
+        type: string
+        default: 'built-apk'
+  push:
+    paths:
+      - 'builds/*.zip'
+      - 'builds/**/*.zip'
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: ai-studio-apk-build-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  DEFAULT_COMPILE_SDK: '35'
+  DEFAULT_BUILD_TOOLS: '35.0.0'
+  DEFAULT_MIN_SDK: '24'
+  GRADLE_OPTS: '-Dorg.gradle.daemon=false -Dorg.gradle.jvmargs=-Xmx3584m -Dfile.encoding=UTF-8'
+
+jobs:
+  build-apk:
+    name: Build Signed Android APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Setup Java 17 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Setup Node.js 20 (for Web / AI Studio exports)
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Locate and safely extract ZIP archive
+        id: extract
+        env:
+          INPUT_ZIP_PATH: ${{ inputs.zip_path }}
+        run: |
+          set -euo pipefail
+          ZIP_FILE="${INPUT_ZIP_PATH:-}"
+
+          if [ -z "$ZIP_FILE" ] || [ ! -f "$ZIP_FILE" ]; then
+            echo "Searching repository for latest .zip archive..."
+            if [ -d "builds" ]; then
+              ZIP_FILE="$(find builds -maxdepth 3 -type f -name '*.zip' -printf '%T@ %p\n' | sort -nr | head -n1 | cut -d' ' -f2- || true)"
+            fi
+          fi
+
+          if [ -z "$ZIP_FILE" ] || [ ! -f "$ZIP_FILE" ]; then
+            ZIP_FILE="$(find . -maxdepth 2 -type f -name '*.zip' -not -path './.git/*' -printf '%T@ %p\n' | sort -nr | head -n1 | cut -d' ' -f2- || true)"
+          fi
+
+          if [ -z "$ZIP_FILE" ] || [ ! -f "$ZIP_FILE" ]; then
+            echo "::error::No .zip archive found in builds/ or repository root."
+            exit 1
+          fi
+
+          echo "zip_file=$ZIP_FILE" >> "$GITHUB_OUTPUT"
+          echo "Using archive: $ZIP_FILE ($(du -h "$ZIP_FILE" | cut -f1))"
+
+          rm -rf "$RUNNER_TEMP/ai_studio_src"
+          mkdir -p "$RUNNER_TEMP/ai_studio_src"
+
+          python3 - "$ZIP_FILE" "$RUNNER_TEMP/ai_studio_src" <<'PYEOF'
+          import os
+          import sys
+          import zipfile
+
+          zip_path = sys.argv[1]
+          dest_dir = os.path.realpath(sys.argv[2])
+
+          with zipfile.ZipFile(zip_path, 'r') as zf:
+              for member in zf.infolist():
+                  name = member.filename.replace('\\', '/')
+                  if not name or name.startswith('__MACOSX/') or name.endswith('.DS_Store'):
+                      continue
+                  target = os.path.realpath(os.path.join(dest_dir, name))
+                  if not (target == dest_dir or target.startswith(dest_dir + os.sep)):
+                      raise RuntimeError(f"Blocked unsafe zip entry (Zip Slip): {name}")
+                  if member.is_dir():
+                      os.makedirs(target, exist_ok=True)
+                  else:
+                      os.makedirs(os.path.dirname(target), exist_ok=True)
+                      with zf.open(member, 'r') as src, open(target, 'wb') as dst:
+                          while True:
+                              chunk = src.read(65536)
+                              if not chunk:
+                                  break
+                              dst.write(chunk)
+          print(f"Safely extracted {zip_path} to {dest_dir}")
+          PYEOF
+
+      - name: Smart detect project structure
+        id: detect
+        env:
+          INPUT_APP_NAME: ${{ inputs.app_name }}
+          INPUT_PACKAGE_NAME: ${{ inputs.package_name }}
+          ZIP_FILE: ${{ steps.extract.outputs.zip_file }}
+        run: |
+          set -euo pipefail
+          SRC_DIR="$RUNNER_TEMP/ai_studio_src"
+
+          python3 - "$SRC_DIR" "$ZIP_FILE" "$INPUT_APP_NAME" "$INPUT_PACKAGE_NAME" "$GITHUB_OUTPUT" <<'PYEOF'
+          import os
+          import re
+          import sys
+
+          src_dir, zip_file, raw_app_name, raw_pkg, out_path = sys.argv[1:6]
+
+          def write_out(k, v):
+              with open(out_path, 'a', encoding='utf-8') as f:
+                  f.write(f"{k}={v}\n")
+
+          def slug_to_label(name):
+              base = os.path.splitext(os.path.basename(name))[0]
+              base = re.sub(r'_\d{8}_\d{6}$', '', base)
+              base = re.sub(r'[-_]+', ' ', base).strip()
+              return base.title()[:32] if base else 'AI Studio App'
+
+          def sanitize_pkg(label):
+              clean = re.sub(r'[^a-zA-Z0-9]', '', label.lower())
+              if not clean or clean[0].isdigit():
+                  clean = 'app' + clean
+              return f'com.aistudio.{clean[:24]}'
+
+          app_name = raw_app_name.strip() or slug_to_label(zip_file)
+          pkg_name = raw_pkg.strip() or sanitize_pkg(app_name)
+          if not re.match(r'^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+$', pkg_name):
+              pkg_name = sanitize_pkg(app_name)
+
+          android_root = None
+          best_score = -1
+          for root, dirs, files in os.walk(src_dir):
+              dirs[:] = [d for d in dirs if d not in ('node_modules', '.git', 'build', '.gradle')]
+              depth = root[len(src_dir):].count(os.sep)
+              if depth > 5:
+                  continue
+              fset = set(files)
+              has_settings = ('settings.gradle' in fset or 'settings.gradle.kts' in fset)
+              has_build = ('build.gradle' in fset or 'build.gradle.kts' in fset)
+              has_gradlew = ('gradlew' in fset)
+              has_app_dir = os.path.isdir(os.path.join(root, 'app'))
+              has_manifest = os.path.isfile(os.path.join(root, 'src', 'main', 'AndroidManifest.xml')) or \
+                             os.path.isfile(os.path.join(root, 'app', 'src', 'main', 'AndroidManifest.xml'))
+
+              is_android = False
+              if has_build:
+                  for bf in ('build.gradle', 'build.gradle.kts'):
+                      p = os.path.join(root, bf)
+                      if os.path.isfile(p):
+                          txt = open(p, 'r', encoding='utf-8', errors='ignore').read()
+                          if any(tok in txt for tok in ('com.android.application', 'com.android.library', 'com.android.tools.build')):
+                              is_android = True
+              if has_settings and has_app_dir:
+                  is_android = True
+              if has_manifest and has_build:
+                  is_android = True
+
+              if is_android:
+                  score = (10 if has_settings else 0) + (8 if has_app_dir else 0) + (5 if has_gradlew else 0) + (4 if has_manifest else 0) - depth
+                  if score > best_score:
+                      best_score = score
+                      android_root = root
+
+          web_root = None
+          if not android_root:
+              candidates = []
+              for root, dirs, files in os.walk(src_dir):
+                  dirs[:] = [d for d in dirs if d not in ('node_modules', '.git', 'dist', 'build')]
+                  depth = root[len(src_dir):].count(os.sep)
+                  if depth > 4:
+                      continue
+                  if 'package.json' in files:
+                      candidates.append((0, depth, root, 'node'))
+                  elif 'index.html' in files:
+                      candidates.append((1, depth, root, 'static'))
+              if candidates:
+                  candidates.sort()
+                  web_root = candidates[0][2]
+                  web_kind = candidates[0][3]
+              else:
+                  web_kind = 'none'
+          else:
+              web_kind = 'none'
+
+          if android_root:
+              print(f"Detected native Android project at: {android_root}")
+              write_out('project_type', 'android')
+              write_out('project_dir', android_root)
+          elif web_root:
+              print(f"Detected Google AI Studio web project ({web_kind}) at: {web_root}")
+              write_out('project_type', f'web-{web_kind}')
+              write_out('project_dir', web_root)
+          else:
+              print("::error::Could not detect build.gradle(.kts), package.json, or index.html inside ZIP archive.")
+              sys.exit(1)
+
+          write_out('app_name', app_name)
+          write_out('package_name', pkg_name)
+          PYEOF
+
+      - name: Accept licenses and install required Android SDK components
+        run: |
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
+          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+
+          # Accept all licenses non-interactively
+          yes | sdkmanager --licenses > /dev/null 2>&1 || true
+
+          # Start with baseline modern SDKs
+          PLATFORMS=("${DEFAULT_COMPILE_SDK}" "34")
+          BUILD_TOOLS=("${DEFAULT_BUILD_TOOLS}" "34.0.0")
+
+          PROJECT_DIR="${{ steps.detect.outputs.project_dir }}"
+          if [ "${{ steps.detect.outputs.project_type }}" = "android" ]; then
+            DETECTED_SDKS="$(grep -RhoE "(compileSdk(Version)?|targetSdk(Version)?)\s*=?\s*['\"]?[0-9]{2}" "$PROJECT_DIR" --include='*.gradle*' 2>/dev/null | grep -Eo '[0-9]{2}' | sort -u || true)"
+            for s in $DETECTED_SDKS; do
+              if [ "$s" -ge 28 ] && [ "$s" -le 36 ]; then
+                PLATFORMS+=("$s")
+              fi
+            done
+            DETECTED_BT="$(grep -RhoE "buildToolsVersion\s*=?\s*['\"][0-9]+\.[0-9]+\.[0-9]+['\"]" "$PROJECT_DIR" --include='*.gradle*' 2>/dev/null | grep -Eo '[0-9]+\.[0-9]+\.[0-9]+' | sort -u || true)"
+            for bt in $DETECTED_BT; do
+              BUILD_TOOLS+=("$bt")
+            done
+          fi
+
+          PACKAGES=("platform-tools")
+          for p in $(printf '%s\n' "${PLATFORMS[@]}" | sort -u); do
+            PACKAGES+=("platforms;android-${p}")
+          done
+          for bt in $(printf '%s\n' "${BUILD_TOOLS[@]}" | sort -u); do
+            PACKAGES+=("build-tools;${bt}")
+          done
+
+          echo "Installing SDK packages: ${PACKAGES[*]}"
+          sdkmanager "${PACKAGES[@]}" || true
+
+          # Select newest installed build-tools dir for zipalign/apksigner later
+          LATEST_BT="$(ls -1 "$SDK_ROOT/build-tools" | sort -V | tail -n1)"
+          echo "LATEST_BUILD_TOOLS=$SDK_ROOT/build-tools/$LATEST_BT" >> "$GITHUB_ENV"
+          echo "Selected build-tools for signing: $LATEST_BT"
+
+      - name: Build web bundle & scaffold Android wrapper (for AI Studio web exports)
+        if: startsWith(steps.detect.outputs.project_type, 'web-')
+        id: wrap
+        env:
+          PROJECT_TYPE: ${{ steps.detect.outputs.project_type }}
+          WEB_DIR: ${{ steps.detect.outputs.project_dir }}
+          APP_NAME: ${{ steps.detect.outputs.app_name }}
+          PACKAGE_NAME: ${{ steps.detect.outputs.package_name }}
+        run: |
+          set -euo pipefail
+          WRAP_DIR="$RUNNER_TEMP/wrapped_android_app"
+          rm -rf "$WRAP_DIR"
+          mkdir -p "$WRAP_DIR/app/src/main/assets/www"
+          PKG_PATH="$(echo "$PACKAGE_NAME" | tr '.' '/')"
+          mkdir -p "$WRAP_DIR/app/src/main/java/$PKG_PATH"
+          mkdir -p "$WRAP_DIR/app/src/main/res/values"
+          mkdir -p "$WRAP_DIR/app/src/main/res/layout"
+          mkdir -p "$WRAP_DIR/app/src/main/res/xml"
+          mkdir -p "$WRAP_DIR/app/src/main/res/mipmap-anydpi-v26"
+          mkdir -p "$WRAP_DIR/app/src/main/res/drawable"
+
+          ASSETS_SRC="$WEB_DIR"
+          if [ "$PROJECT_TYPE" = "web-node" ]; then
+            echo "Building web project in $WEB_DIR..."
+            pushd "$WEB_DIR" > /dev/null
+            if [ -f package-lock.json ]; then
+              npm ci --no-audit --no-fund || npm install --legacy-peer-deps --no-audit --no-fund
+            else
+              npm install --legacy-peer-deps --no-audit --no-fund
+            fi
+            # Use relative base for Vite so assets work inside Android WebViewAssetLoader
+            if [ -f vite.config.ts ] || [ -f vite.config.js ] || [ -f vite.config.mts ]; then
+              npx vite build --base=./ || npm run build
+            elif grep -q '"build"' package.json; then
+              PUBLIC_URL=. npm run build
+            fi
+            popd > /dev/null
+
+            for candidate in dist build out www public; do
+              if [ -f "$WEB_DIR/$candidate/index.html" ]; then
+                ASSETS_SRC="$WEB_DIR/$candidate"
+                break
+              fi
+            done
+          fi
+
+          if [ ! -f "$ASSETS_SRC/index.html" ]; then
+            echo "::error::index.html not found in $ASSETS_SRC after build."
+            exit 1
+          fi
+
+          echo "Bundling web assets from: $ASSETS_SRC"
+          cp -r "$ASSETS_SRC"/. "$WRAP_DIR/app/src/main/assets/www/"
+
+          cat > "$WRAP_DIR/settings.gradle" <<EOF
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "WrappedAIStudioApp"
+          include ':app'
+          EOF
+
+          cat > "$WRAP_DIR/build.gradle" <<'EOF'
+          plugins {
+              id 'com.android.application' version '8.5.2' apply false
+          }
+          EOF
+
+          cat > "$WRAP_DIR/gradle.properties" <<'EOF'
+          org.gradle.jvmargs=-Xmx2560m -Dfile.encoding=UTF-8
+          android.useAndroidX=true
+          android.enableJetifier=true
+          android.nonTransitiveRClass=true
+          EOF
+
+          cat > "$WRAP_DIR/app/build.gradle" <<EOF
+          plugins {
+              id 'com.android.application'
+          }
+
+          android {
+              namespace '${PACKAGE_NAME}'
+              compileSdk ${DEFAULT_COMPILE_SDK}
+
+              defaultConfig {
+                  applicationId '${PACKAGE_NAME}'
+                  minSdk ${DEFAULT_MIN_SDK}
+                  targetSdk ${DEFAULT_COMPILE_SDK}
+                  versionCode 1
+                  versionName '1.0.0'
+              }
+
+              buildTypes {
+                  release {
+                      minifyEnabled false
+                      proguardFiles getDefaultProguardFile('proguard-android-optimize.txt')
+                  }
+              }
+
+              compileOptions {
+                  sourceCompatibility JavaVersion.VERSION_17
+                  targetCompatibility JavaVersion.VERSION_17
+              }
+          }
+
+          dependencies {
+              implementation 'androidx.appcompat:appcompat:1.7.0'
+              implementation 'androidx.webkit:webkit:1.11.0'
+          }
+          EOF
+
+          cat > "$WRAP_DIR/app/src/main/AndroidManifest.xml" <<EOF
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.INTERNET" />
+              <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+
+              <application
+                  android:allowBackup="true"
+                  android:label="@string/app_name"
+                  android:icon="@mipmap/ic_launcher"
+                  android:roundIcon="@mipmap/ic_launcher"
+                  android:usesCleartextTraffic="true"
+                  android:hardwareAccelerated="true"
+                  android:theme="@style/AppTheme">
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true"
+                      android:configChanges="orientation|screenSize|keyboardHidden|smallestScreenSize|screenLayout">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          EOF
+
+          SAFE_APP_NAME="$(python3 -c "import html,sys; print(html.escape(sys.argv[1]))" "$APP_NAME")"
+          cat > "$WRAP_DIR/app/src/main/res/values/strings.xml" <<EOF
+          <resources>
+              <string name="app_name">${SAFE_APP_NAME}</string>
+          </resources>
+          EOF
+
+          cat > "$WRAP_DIR/app/src/main/res/values/styles.xml" <<'EOF'
+          <resources>
+              <style name="AppTheme" parent="Theme.AppCompat.DayNight.NoActionBar">
+                  <item name="android:windowBackground">#0F172A</item>
+                  <item name="android:statusBarColor">#0F172A</item>
+                  <item name="android:navigationBarColor">#0F172A</item>
+              </style>
+          </resources>
+          EOF
+
+          cat > "$WRAP_DIR/app/src/main/res/drawable/ic_launcher_fg.xml" <<'EOF'
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="108dp"
+              android:height="108dp"
+              android:viewportWidth="108"
+              android:viewportHeight="108">
+              <path
+                  android:fillColor="#FFFFFF"
+                  android:pathData="M54,24L62,46L84,54L62,62L54,84L46,62L24,54L46,46Z" />
+          </vector>
+          EOF
+
+          cat > "$WRAP_DIR/app/src/main/res/drawable/ic_launcher_bg.xml" <<'EOF'
+          <shape xmlns:android="http://schemas.android.com/apk/res/android">
+              <gradient
+                  android:angle="135"
+                  android:startColor="#2563EB"
+                  android:endColor="#7C3AED" />
+          </shape>
+          EOF
+
+          cat > "$WRAP_DIR/app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml" <<'EOF'
+          <adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+              <background android:drawable="@drawable/ic_launcher_bg" />
+              <foreground android:drawable="@drawable/ic_launcher_fg" />
+          </adaptive-icon>
+          EOF
+
+          cat > "$WRAP_DIR/app/src/main/java/$PKG_PATH/MainActivity.java" <<EOF
+          package ${PACKAGE_NAME};
+
+          import android.annotation.SuppressLint;
+          import android.content.Intent;
+          import android.net.Uri;
+          import android.os.Bundle;
+          import android.webkit.ValueCallback;
+          import android.webkit.WebChromeClient;
+          import android.webkit.WebResourceRequest;
+          import android.webkit.WebResourceResponse;
+          import android.webkit.WebSettings;
+          import android.webkit.WebView;
+          import android.webkit.WebViewClient;
+          import androidx.activity.OnBackPressedCallback;
+          import androidx.activity.result.ActivityResultLauncher;
+          import androidx.activity.result.contract.ActivityResultContracts;
+          import androidx.appcompat.app.AppCompatActivity;
+          import androidx.webkit.WebViewAssetLoader;
+
+          public class MainActivity extends AppCompatActivity {
+              private WebView webView;
+              private ValueCallback<Uri[]> filePathCallback;
+
+              private final ActivityResultLauncher<Intent> fileChooserLauncher =
+                  registerForActivityResult(new ActivityResultContracts.StartActivityForResult(), result -> {
+                      if (filePathCallback == null) return;
+                      Uri[] results = WebChromeClient.FileChooserParams.parseResult(
+                          result.getResultCode(), result.getData());
+                      filePathCallback.onReceiveValue(results);
+                      filePathCallback = null;
+                  });
+
+              @SuppressLint("SetJavaScriptEnabled")
+              @Override
+              protected void onCreate(Bundle savedInstanceState) {
+                  super.onCreate(savedInstanceState);
+                  webView = new WebView(this);
+                  setContentView(webView);
+
+                  final WebViewAssetLoader assetLoader = new WebViewAssetLoader.Builder()
+                      .addPathHandler("/assets/", new WebViewAssetLoader.AssetsPathHandler(this))
+                      .build();
+
+                  WebSettings settings = webView.getSettings();
+                  settings.setJavaScriptEnabled(true);
+                  settings.setDomStorageEnabled(true);
+                  settings.setDatabaseEnabled(true);
+                  settings.setAllowFileAccess(false);
+                  settings.setAllowContentAccess(true);
+                  settings.setLoadWithOverviewMode(true);
+                  settings.setUseWideViewPort(true);
+                  settings.setMediaPlaybackRequiresUserGesture(false);
+                  settings.setMixedContentMode(WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE);
+
+                  webView.setWebViewClient(new WebViewClient() {
+                      @Override
+                      public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
+                          return assetLoader.shouldInterceptRequest(request.getUrl());
+                      }
+
+                      @Override
+                      public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
+                          String url = request.getUrl().toString();
+                          if (url.startsWith("https://appassets.androidplatform.net/")) {
+                              return false;
+                          }
+                          try {
+                              startActivity(new Intent(Intent.ACTION_VIEW, request.getUrl()));
+                              return true;
+                          } catch (Exception e) {
+                              return false;
+                          }
+                      }
+                  });
+
+                  webView.setWebChromeClient(new WebChromeClient() {
+                      @Override
+                      public boolean onShowFileChooser(WebView view, ValueCallback<Uri[]> callback, FileChooserParams params) {
+                          if (filePathCallback != null) filePathCallback.onReceiveValue(null);
+                          filePathCallback = callback;
+                          try {
+                              fileChooserLauncher.launch(params.createIntent());
+                              return true;
+                          } catch (Exception e) {
+                              filePathCallback = null;
+                              return false;
+                          }
+                      }
+                  });
+
+                  getOnBackPressedDispatcher().addCallback(this, new OnBackPressedCallback(true) {
+                      @Override
+                      public void handleOnBackPressed() {
+                          if (webView.canGoBack()) {
+                              webView.goBack();
+                          } else {
+                              finish();
+                          }
+                      }
+                  });
+
+                  webView.loadUrl("https://appassets.androidplatform.net/assets/www/index.html");
+              }
+
+              @Override
+              protected void onDestroy() {
+                  if (webView != null) webView.destroy();
+                  super.onDestroy();
+              }
+          }
+          EOF
+
+          echo "android_build_dir=$WRAP_DIR" >> "$GITHUB_OUTPUT"
+
+      - name: Determine final Android project directory
+        id: target
+        run: |
+          if [ "${{ steps.detect.outputs.project_type }}" = "android" ]; then
+            echo "dir=${{ steps.detect.outputs.project_dir }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "dir=${{ steps.wrap.outputs.android_build_dir }}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Setup Gradle (fallback when wrapper is missing)
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.8'
+
+      - name: Repair missing Gradle config, properties & wrapper
+        env:
+          BUILD_DIR: ${{ steps.target.outputs.dir }}
+        run: |
+          set -euo pipefail
+          cd "$BUILD_DIR"
+
+          # Dynamically generate local.properties pointing to the runner Android SDK
+          if [ ! -f local.properties ]; then
+            echo "local.properties missing; generating dynamically..."
+            echo "sdk.dir=$ANDROID_SDK_ROOT" > local.properties
+          else
+            grep -v '^sdk\.dir=' local.properties > local.properties.tmp || true
+            echo "sdk.dir=$ANDROID_SDK_ROOT" >> local.properties.tmp
+            mv local.properties.tmp local.properties
+          fi
+
+          # Ensure settings.gradle exists
+          if [ ! -f settings.gradle ] && [ ! -f settings.gradle.kts ]; then
+            echo "settings.gradle missing; generating dynamically..."
+            if [ -d app ]; then
+              cat > settings.gradle <<'EOF'
+          rootProject.name = "AIStudioApp"
+          include ':app'
+          EOF
+            else
+              echo "rootProject.name = \"AIStudioApp\"" > settings.gradle
+            fi
+          fi
+
+          # Dynamically generate or patch gradle.properties with AndroidX & CI flags
+          if [ ! -f gradle.properties ]; then
+            echo "gradle.properties missing; generating dynamically..."
+            cat > gradle.properties <<'EOF'
+          org.gradle.jvmargs=-Xmx3584m -Dfile.encoding=UTF-8
+          org.gradle.daemon=false
+          android.useAndroidX=true
+          android.enableJetifier=true
+          EOF
+          else
+            grep -q '^android.useAndroidX=' gradle.properties || echo 'android.useAndroidX=true' >> gradle.properties
+            grep -q '^android.enableJetifier=' gradle.properties || echo 'android.enableJetifier=true' >> gradle.properties
+            grep -q '^org.gradle.daemon=' gradle.properties || echo 'org.gradle.daemon=false' >> gradle.properties
+          fi
+
+          # If gradlew or gradle-wrapper.jar is missing, run gradle wrapper and chmod +x gradlew
+          if [ ! -f gradlew ] || [ ! -f gradle/wrapper/gradle-wrapper.jar ]; then
+            echo "Gradle wrapper missing or incomplete; generating with 'gradle wrapper'..."
+            if gradle wrapper --gradle-version 8.8 --no-daemon; then
+              chmod +x gradlew
+              echo "USE_GRADLEW=true" >> "$GITHUB_ENV"
+              echo "Successfully generated executable ./gradlew wrapper."
+            else
+              echo "::warning::'gradle wrapper' failed; falling back to preinstalled gradle binary."
+              echo "USE_GRADLEW=false" >> "$GITHUB_ENV"
+            fi
+          else
+            chmod +x gradlew
+            echo "USE_GRADLEW=true" >> "$GITHUB_ENV"
+            echo "Existing ./gradlew found and marked executable."
+          fi
+
+      - name: Prepare signing keystore (custom secret or auto-generated)
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          KS_PATH="$RUNNER_TEMP/release.jks"
+          if [ -n "${KEYSTORE_BASE64:-}" ]; then
+            echo "Using repository signing keystore secret."
+            echo "$KEYSTORE_BASE64" | base64 -d > "$KS_PATH"
+            KS_PASS="${KEYSTORE_PASSWORD:-android}"
+            KS_ALIAS="${KEY_ALIAS:-release}"
+            K_PASS="${KEY_PASSWORD:-$KS_PASS}"
+            SIGN_MODE="custom-secret"
+          else
+            echo "No KEYSTORE_BASE64 secret found; generating ephemeral release keystore..."
+            KS_PASS="aistudio2026"
+            KS_ALIAS="aistudiokey"
+            K_PASS="aistudio2026"
+            keytool -genkeypair -v \
+              -keystore "$KS_PATH" \
+              -alias "$KS_ALIAS" \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -storepass "$KS_PASS" \
+              -keypass "$K_PASS" \
+              -dname "CN=AI Studio APK Builder, OU=Cloud Build, O=AI Studio, L=Cloud, ST=Cloud, C=US"
+            SIGN_MODE="auto-generated"
+          fi
+
+          echo "KS_PATH=$KS_PATH" >> "$GITHUB_ENV"
+          echo "KS_PASS=$KS_PASS" >> "$GITHUB_ENV"
+          echo "KS_ALIAS=$KS_ALIAS" >> "$GITHUB_ENV"
+          echo "K_PASS=$K_PASS" >> "$GITHUB_ENV"
+          echo "SIGN_MODE=$SIGN_MODE" >> "$GITHUB_ENV"
+
+      - name: Compile Android APK
+        id: compile
+        env:
+          BUILD_DIR: ${{ steps.target.outputs.dir }}
+        run: |
+          set -euo pipefail
+          cd "$BUILD_DIR"
+
+          if [ "${USE_GRADLEW:-false}" = "true" ]; then
+            CMD="./gradlew"
+          else
+            CMD="gradle"
+          fi
+
+          BUILD_VARIANT="release"
+          echo "Running $CMD assembleRelease --no-daemon --stacktrace"
+          if ! $CMD assembleRelease --no-daemon --stacktrace; then
+            echo "::warning::assembleRelease failed; falling back to assembleDebug and signing..."
+            BUILD_VARIANT="debug-fallback"
+            $CMD assembleDebug --no-daemon --stacktrace
+          fi
+
+          echo "build_variant=$BUILD_VARIANT" >> "$GITHUB_OUTPUT"
+
+      - name: Align, sign, and verify APK
+        id: sign
+        env:
+          BUILD_DIR: ${{ steps.target.outputs.dir }}
+          APP_NAME: ${{ steps.detect.outputs.app_name }}
+        run: |
+          set -euo pipefail
+          RAW_APK="$(find "$BUILD_DIR" -type f -path '*/outputs/apk/*' -name '*.apk' ! -name '*androidTest*' | sort | head -n1 || true)"
+
+          # Prefer release unsigned/signed apk if multiple exist
+          RELEASE_CANDIDATE="$(find "$BUILD_DIR" -type f -path '*/outputs/apk/release/*' -name '*.apk' ! -name '*androidTest*' | sort | head -n1 || true)"
+          if [ -n "$RELEASE_CANDIDATE" ]; then
+            RAW_APK="$RELEASE_CANDIDATE"
+          fi
+
+          if [ -z "$RAW_APK" ] || [ ! -f "$RAW_APK" ]; then
+            echo "::error::Build finished but no .apk file was found under outputs/apk/."
+            exit 1
+          fi
+
+          echo "Raw APK located: $RAW_APK"
+          OUT_DIR="$RUNNER_TEMP/final_apk"
+          rm -rf "$OUT_DIR"
+          mkdir -p "$OUT_DIR"
+
+          SAFE_FILE="$(echo "$APP_NAME" | tr ' ' '_' | tr -cd 'A-Za-z0-9_-')"
+          [ -z "$SAFE_FILE" ] && SAFE_FILE="AIStudioApp"
+          ALIGNED_APK="$RUNNER_TEMP/aligned.apk"
+          SIGNED_APK="$OUT_DIR/${SAFE_FILE}-signed.apk"
+
+          "$LATEST_BUILD_TOOLS/zipalign" -f -p 4 "$RAW_APK" "$ALIGNED_APK"
+          "$LATEST_BUILD_TOOLS/apksigner" sign \
+            --ks "$KS_PATH" \
+            --ks-pass "pass:$KS_PASS" \
+            --ks-key-alias "$KS_ALIAS" \
+            --key-pass "pass:$K_PASS" \
+            --v1-signing-enabled true \
+            --v2-signing-enabled true \
+            --v3-signing-enabled true \
+            --out "$SIGNED_APK" \
+            "$ALIGNED_APK"
+
+          "$LATEST_BUILD_TOOLS/apksigner" verify --verbose "$SIGNED_APK"
+
+          APK_SIZE="$(du -h "$SIGNED_APK" | cut -f1)"
+          APK_SHA256="$(sha256sum "$SIGNED_APK" | awk '{print $1}')"
+          echo "apk_path=$SIGNED_APK" >> "$GITHUB_OUTPUT"
+          echo "apk_name=$(basename "$SIGNED_APK")" >> "$GITHUB_OUTPUT"
+          echo "apk_size=$APK_SIZE" >> "$GITHUB_OUTPUT"
+          echo "apk_sha256=$APK_SHA256" >> "$GITHUB_OUTPUT"
+
+          {
+            echo "## AI Studio APK Builder — Build Summary"
+            echo ""
+            echo "| Field | Value |"
+            echo "|-------|-------|"
+            echo "| Source ZIP | \`${{ steps.extract.outputs.zip_file }}\` |"
+            echo "| Detected Type | \`${{ steps.detect.outputs.project_type }}\` |"
+            echo "| App Name | \`${{ steps.detect.outputs.app_name }}\` |"
+            echo "| Package ID | \`${{ steps.detect.outputs.package_name }}\` |"
+            echo "| Build Variant | \`${{ steps.compile.outputs.build_variant }}\` |"
+            echo "| Signing Mode | \`${SIGN_MODE}\` |"
+            echo "| Output APK | \`$(basename "$SIGNED_APK")\` ($APK_SIZE) |"
+            echo "| SHA-256 | \`$APK_SHA256\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload signed APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ inputs.artifact_name || 'built-apk' }}
+          path: ${{ steps.sign.outputs.apk_path }}
+          retention-days: 1
+          if-no-files-found: error
